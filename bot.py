@@ -3,12 +3,11 @@ import json
 import logging
 import threading
 import time
-import random
 import re
 from datetime import datetime, time as dtime
 from zoneinfo import ZoneInfo
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions, InputFile
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions
 from telegram.ext import Application, CommandHandler, ContextTypes, CallbackQueryHandler, MessageHandler, filters
 from telegram.constants import ParseMode
 
@@ -36,16 +35,18 @@ BOT_TOKEN = os.environ.get('BOT_TOKEN')
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is not set!")
 
-OWNER_ID = int(os.environ.get('OWNER_ID', 8986441675))
+# Owner ID - Default set to 8471373583, can be overridden by env
+OWNER_ID = int(os.environ.get('OWNER_ID', 8471373583))
 CHANNEL_INVITE_LINK = os.environ.get('CHANNEL_INVITE_LINK', "https://t.me/+5Z_XCSm-BzE4YTJl")
 CHANNEL_DISPLAY_NAME = os.environ.get('CHANNEL_DISPLAY_NAME', "KALYUG ESCROW")
 
 ADMINS_FILE = "admins.json"
 GROUPS_FILE = "groups.json"
+WARN_FILE = "warns.json"
 MAX_ADMINS = 25
 IST = ZoneInfo("Asia/Kolkata")
 
-# ============ STYLISH FONTS (NO EMOJIS) ============
+# ============ STYLISH FONTS ============
 STYLISH = {
     'A': '𝐀', 'B': '𝐁', 'C': '𝐂', 'D': '𝐃', 'E': '𝐄', 'F': '𝐅',
     'G': '𝐆', 'H': '𝐇', 'I': '𝐈', 'J': '𝐉', 'K': '𝐊', 'L': '𝐋',
@@ -70,7 +71,7 @@ def stylish(text):
             result += char
     return result
 
-# ============ HELPERS ============
+# ============ LOAD/SAVE ============
 def load_json(fp, default):
     if os.path.exists(fp):
         try:
@@ -89,8 +90,9 @@ def save_json(fp, data):
 
 admins = load_json(ADMINS_FILE, {})
 groups = load_json(GROUPS_FILE, {})
+warns = load_json(WARN_FILE, {})
 
-# ============ IS ADMIN / OWNER ============
+# ============ HELPERS ============
 def is_owner(uid):
     return uid == OWNER_ID
 
@@ -117,6 +119,91 @@ def is_group_admin(update, context):
     except Exception:
         return False
 
+# ============ WARN WORDS ============
+WARN_WORDS = ['bad', 'shit', 'fuck', 'idiot', 'stupid', 'dumb', 'bastard', 'niga']
+BAN_WORDS = ['death', 'kill', 'suicide', 'threat', 'abuse', 'scam', 'fraud']
+
+async def check_words(update, context):
+    if not update.message or not update.message.text:
+        return
+    
+    text = update.message.text.lower()
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    
+    # Check if user is admin or owner
+    if is_approved_admin(user_id) or is_group_admin(update, context):
+        return
+    
+    # Check for ban words - instant ban
+    for word in BAN_WORDS:
+        if word in text:
+            try:
+                await context.bot.ban_chat_member(chat_id, user_id)
+                msg = f"""
+{stylish('USER BANNED')}
+
+@{update.effective_user.username or 'User'} {stylish('has been banned for using abusive language')}!
+{stylish('Reason')}: {word}
+{stylish('Action')}: {stylish('INSTANT BAN')}
+"""
+                await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+                return
+            except Exception as e:
+                logger.warning(f"Ban failed: {e}")
+            return
+    
+    # Check for warn words
+    for word in WARN_WORDS:
+        if word in text:
+            uid = str(user_id)
+            cid = str(chat_id)
+            key = f"{cid}_{uid}"
+            
+            if key not in warns:
+                warns[key] = {"count": 0, "warns": []}
+            
+            warns[key]["count"] += 1
+            warns[key]["warns"].append({"word": word, "time": str(datetime.now())})
+            save_json(WARN_FILE, warns)
+            
+            warn_count = warns[key]["count"]
+            
+            if warn_count >= 3:
+                try:
+                    await context.bot.restrict_chat_member(
+                        chat_id, 
+                        user_id,
+                        ChatPermissions(can_send_messages=False)
+                    )
+                    msg = f"""
+{stylish('USER MUTED')}
+
+@{update.effective_user.username or 'User'} {stylish('has been muted for 3 warnings')}!
+{stylish('Warning')}: {warn_count}/3
+{stylish('Action')}: {stylish('MUTED')}
+"""
+                    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+                    warns[key]["count"] = 0
+                    save_json(WARN_FILE, warns)
+                    return
+                except Exception as e:
+                    logger.warning(f"Mute failed: {e}")
+            else:
+                remaining = 3 - warn_count
+                msg = f"""
+{stylish('WARNING')} {warn_count}/3
+
+@{update.effective_user.username or 'User'} {stylish('please avoid using inappropriate words')}!
+{stylish('Word')}: {word}
+{stylish('Remaining warnings')}: {remaining}
+
+{stylish('Next violation will result in mute')}!
+"""
+                await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+                await update.message.delete()
+                return
+
 # ============ LOCK / UNLOCK ============
 LOCKED_PERMS = ChatPermissions(
     can_send_messages=False, can_send_audios=False, can_send_documents=False,
@@ -133,7 +220,6 @@ UNLOCKED_PERMS = ChatPermissions(
 
 async def lock_cmd(update, context):
     chat = update.effective_chat
-    user = update.effective_user
     
     if chat.type not in ("group", "supergroup"):
         await update.message.reply_text("This only works in groups!")
@@ -141,10 +227,6 @@ async def lock_cmd(update, context):
     
     if not is_group_admin(update, context):
         await update.message.reply_text("Only admins can use this!")
-        return
-    
-    if chat.type == "private":
-        await update.message.reply_text("Please use this command in the group you want to lock!")
         return
     
     try:
@@ -161,7 +243,6 @@ async def lock_cmd(update, context):
         """
         await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
     except Exception as e:
-        logger.warning(f"Lock failed: {e}")
         await update.message.reply_text("Failed to lock! Make sure bot is admin with restrict permissions.")
 
 async def unlock_cmd(update, context):
@@ -190,7 +271,6 @@ async def unlock_cmd(update, context):
         """
         await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
     except Exception as e:
-        logger.warning(f"Unlock failed: {e}")
         await update.message.reply_text("Failed to unlock! Make sure bot is admin with restrict permissions.")
 
 # ============ TIME ============
@@ -208,7 +288,7 @@ async def time_cmd(update, context):
 async def sendphoto_cmd(update, context):
     user = update.effective_user
     
-    if not is_bot_admin(user.id):
+    if not is_approved_admin(user.id):
         await update.message.reply_text("Only approved admins can use this!")
         return
     
@@ -230,7 +310,7 @@ async def sendphoto_cmd(update, context):
 async def sendgif_cmd(update, context):
     user = update.effective_user
     
-    if not is_bot_admin(user.id):
+    if not is_approved_admin(user.id):
         await update.message.reply_text("Only approved admins can use this!")
         return
     
@@ -252,7 +332,7 @@ async def sendgif_cmd(update, context):
 async def sendaudio_cmd(update, context):
     user = update.effective_user
     
-    if not is_bot_admin(user.id):
+    if not is_approved_admin(user.id):
         await update.message.reply_text("Only approved admins can use this!")
         return
     
@@ -260,11 +340,9 @@ async def sendaudio_cmd(update, context):
         await update.message.reply_text("Please use this command in the group!")
         return
     
-    # Voice message from user
     if update.message and update.message.voice:
-        voice = update.message.voice
         try:
-            await context.bot.send_voice(update.effective_chat.id, voice.file_id)
+            await context.bot.send_voice(update.effective_chat.id, update.message.voice.file_id)
             await update.message.reply_text("Voice message sent to group!")
         except Exception as e:
             await update.message.reply_text(f"Failed to send voice: {e}")
@@ -441,13 +519,15 @@ async def start_cmd(update, context):
     is_admin = is_approved_admin(uid)
     
     if update.effective_chat.type == "private":
-        msg = f"""
+        if is_admin:
+            msg = f"""
 {stylish('WELCOME TO KALYUG ESCROW BOT')}
 
 {stylish('User')}: {user.first_name}
 {stylish('ID')}: {uid}
+{stylish('Role')}: {stylish('ADMIN')}
 
-{stylish('COMMANDS')}:
+{stylish('ADMIN COMMANDS')}:
 
 {stylish('/lock')} - Lock group
 {stylish('/unlock')} - Unlock group
@@ -456,16 +536,26 @@ async def start_cmd(update, context):
 {stylish('/sendgif LINK')} - Send GIF
 {stylish('/sendaudio')} - Send voice
 {stylish('/adminlist')} - List admins
-
-{stylish('ADMIN COMMANDS')}:
-{stylish('/approve USER_ID')} - Approve admin
-{stylish('/removeadmin USER_ID')} - Remove admin
 {stylish('/broadcast MESSAGE')} - Broadcast
 {stylish('/setlock HH:MM')} - Auto lock
 {stylish('/setunlock HH:MM')} - Auto unlock
 
 {stylish('CHANNEL')}: @KALYUGESCROWSERVICE
 """
+        else:
+            msg = f"""
+{stylish('WELCOME TO KALYUG ESCROW BOT')}
+
+{stylish('User')}: {user.first_name}
+{stylish('ID')}: {uid}
+
+{stylish('CHANNEL')}: @KALYUGESCROWSERVICE
+
+{stylish('This bot is for group management and escrow services')}
+
+{stylish('Join the channel for updates')}!
+"""
+        
         keyboard = [[InlineKeyboardButton("Join Channel", url=CHANNEL_INVITE_LINK)]]
         await update.message.reply_text(
             msg,
@@ -474,14 +564,34 @@ async def start_cmd(update, context):
         )
     else:
         await update.message.reply_text(
-            f"{stylish('KALYUG ESCROW BOT')}\n\nBot is active here!\nAdmins can use /lock and /unlock",
+            f"{stylish('KALYUG ESCROW BOT')}\n\nBot is active here!",
             parse_mode=ParseMode.HTML
         )
 
 # ============ HELP ============
 async def help_cmd(update, context):
+    user = update.effective_user
+    uid = user.id
+    is_admin = is_approved_admin(uid)
+    
+    if not is_admin:
+        msg = f"""
+{stylish('HELP MENU')}
+
+{stylish('This bot is for group management')}
+
+{stylish('Commands are only for approved admins')}
+
+{stylish('Join')}: @KALYUGESCROWSERVICE
+{stylish('Support')}: @ERRORLIVE
+"""
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        return
+    
     msg = f"""
 {stylish('HELP MENU')}
+
+{stylish('ADMIN COMMANDS')}:
 
 {stylish('/lock')} - Lock group
 {stylish('/unlock')} - Unlock group
@@ -490,19 +600,19 @@ async def help_cmd(update, context):
 {stylish('/sendgif LINK')} - Send GIF
 {stylish('/sendaudio')} - Send voice
 {stylish('/adminlist')} - List admins
-
-{stylish('ADMIN COMMANDS')}:
-{stylish('/approve USER_ID')} - Approve admin
-{stylish('/removeadmin USER_ID')} - Remove admin
 {stylish('/broadcast MESSAGE')} - Broadcast
 {stylish('/setlock HH:MM')} - Auto lock
 {stylish('/setunlock HH:MM')} - Auto unlock
+
+{stylish('OWNER COMMANDS')}:
+{stylish('/approve USER_ID')} - Approve admin
+{stylish('/removeadmin USER_ID')} - Remove admin
 
 {stylish('SUPPORT')}: @ERRORLIVE
 """
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
-# ============ MESSAGE HANDLER (for voice) ============
+# ============ MESSAGE HANDLER ============
 async def handle_message(update, context):
     user = update.effective_user
     
@@ -512,12 +622,20 @@ async def handle_message(update, context):
             await update.message.reply_text("Only approved admins can send voice messages!")
             return
         
+        if update.effective_chat.type == "private":
+            await update.message.reply_text("Please use this command in the group!")
+            return
+        
         try:
-            voice = update.message.voice
-            await context.bot.send_voice(update.effective_chat.id, voice.file_id)
+            await context.bot.send_voice(update.effective_chat.id, update.message.voice.file_id)
             await update.message.reply_text("Voice message forwarded!")
         except Exception as e:
             await update.message.reply_text(f"Failed to send voice: {e}")
+        return
+    
+    # Word filter - only in groups
+    if update.effective_chat.type in ("group", "supergroup"):
+        await check_words(update, context)
 
 # ============ ERROR HANDLER ============
 async def error_handler(update, context):
@@ -563,6 +681,10 @@ def schedule_group_jobs(app, chat_id):
             pass
 
 def main():
+    if OWNER_ID == 0:
+        logger.error("OWNER_ID environment variable is not set!")
+        return
+    
     logger.info("Starting KALYUG ESCROW BOT...")
     
     # Start Flask
@@ -588,7 +710,7 @@ def main():
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("setlock", setlock_cmd))
     app.add_handler(CommandHandler("setunlock", setunlock_cmd))
-    app.add_handler(MessageHandler(filters.VOICE, handle_message))
+    app.add_handler(MessageHandler(filters.ALL, handle_message))
     app.add_error_handler(error_handler)
     
     # Reload schedules
@@ -601,7 +723,6 @@ def main():
     logger.info("=" * 50)
     logger.info("KALYUG ESCROW BOT")
     logger.info(f"Owner ID: {OWNER_ID}")
-    logger.info(f"Channel: {CHANNEL_DISPLAY_NAME}")
     logger.info("Bot is ready!")
     logger.info("=" * 50)
     
